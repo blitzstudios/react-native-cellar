@@ -4,11 +4,22 @@ import { configureCellar } from '../index';
 import { resetOnceGuards } from '../diagnostics/once_guard';
 import { bindSqliteStore, getOpenSqliteConnections, openNitroConnection, retrySqliteStores } from './nitro_connection';
 
-jest.mock('react-native-nitro-sqlite', () => ({ open: jest.fn(), openSecondary: jest.fn(), NitroSQLite: { native: { close: jest.fn(), drop: jest.fn() } } }));
+jest.mock('react-native-nitro-sqlite', () => ({
+  open: jest.fn(),
+  openSecondary: jest.fn(),
+  NitroSQLite: { native: { close: jest.fn(), drop: jest.fn(), execute: jest.fn() } },
+}));
 
 const mockOpen = open as jest.MockedFunction<typeof open>;
 const mockOpenSecondary = openSecondary as jest.MockedFunction<typeof openSecondary>;
 const mockNativeClose = NitroSQLite.native.close as jest.MockedFunction<typeof NitroSQLite.native.close>;
+const mockNativeExecute = NitroSQLite.native.execute as jest.MockedFunction<typeof NitroSQLite.native.execute>;
+/** Has nitro report a connection registered under each of `names`, as a previous JS runtime leaves them. */
+const registeredNatively = (...names: string[]) =>
+  mockNativeExecute.mockImplementation(((name: string) => {
+    if (!names.includes(name)) throw new Error(`Database ${name} is not open`);
+    return { rows: { _array: [] } };
+  }) as never);
 /** What nitro throws when a secondary handle's name is still registered — the only marker that says so. */
 const handleInUse = () => new Error("handle 'things:reader' is already in use by an open connection");
 const captureException = jest.fn();
@@ -66,6 +77,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   // Each report is filed once per scope per session, and these tests reuse scopes.
   resetOnceGuards();
+  registeredNatively();
   warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
 
@@ -154,10 +166,10 @@ describe('openNitroConnection — the dedicated read handle', () => {
     expect(lastReport().context).toContain('a reopen and a refetch');
   });
 
-  // A JS reload replaces the JS runtime inside the running process, so `openConnections` comes back empty
-  // while nitro still holds every handle the previous runtime opened. The writer re-registers by name; the reader is
-  // the one whose name is exclusive, and losing it is what puts the store's whole working set back on the JS heap.
-  it('reclaims a reader handle a previous JS runtime left open, rather than giving it up', () => {
+  // A JS reload replaces the JS runtime inside the running process, so `openConnections` comes back empty while nitro
+  // still holds every handle the previous runtime opened, and a read that runtime started can still be running on one.
+  // Closing it by name frees the connection under that read.
+  it('leaves a reader handle a previous JS runtime left open, and takes a name of its own rather than giving the reader up', () => {
     mockOpen.mockReturnValue(fakeHandle() as never);
     const reader = fakeHandle();
     mockOpenSecondary.mockImplementationOnce(() => {
@@ -167,30 +179,10 @@ describe('openNitroConnection — the dedicated read handle', () => {
 
     const conn = openNitroConnection('things', { dedicatedReader: true });
 
-    expect(mockNativeClose).toHaveBeenCalledWith('things:reader');
-    expect(mockOpenSecondary).toHaveBeenLastCalledWith({ name: 'things', handle: 'things:reader' });
-    expect(conn.reader).toBeDefined();
-    expect(captureException).not.toHaveBeenCalled();
-  });
-
-  it('takes a handle name of its own when the stale one will not close, which cannot collide either', () => {
-    mockOpen.mockReturnValue(fakeHandle() as never);
-    const reader = fakeHandle();
-    mockOpenSecondary.mockImplementationOnce(() => {
-      throw handleInUse();
-    });
-    mockOpenSecondary.mockReturnValue(reader as never);
-    // Keyed by name: the stale writer's close, which runs first when this runtime does not hold the name, goes through.
-    mockNativeClose.mockImplementation((handle: string) => {
-      if (handle === 'things:reader') throw new Error('not ours to close');
-    });
-
-    const conn = openNitroConnection('things', { dedicatedReader: true });
-
-    expect(conn.reader).toBeDefined();
+    expect(mockNativeClose).not.toHaveBeenCalled();
     expect(String(mockOpenSecondary.mock.lastCall?.[0].handle)).toMatch(/^things:reader:.+/);
+    expect(conn.reader).toBeDefined();
     expect(captureException).not.toHaveBeenCalled();
-    mockNativeClose.mockImplementation(() => undefined);
   });
 });
 
@@ -329,28 +321,31 @@ describe('binding a store', () => {
  * untidy: they are what makes the *next* attempt — a retry, or a Fast Refresh re-running the same init — report a
  * handle collision on top of the failure that actually happened.
  */
-// The writer half of the same reload. nitro's `open` registers over a name it already holds without closing the old
-// handle, and every statement of a batch looks its handle up by name, so a batch the old runtime had in flight would
-// finish on the new handle and leave its `BEGIN EXCLUSIVE` open on the leaked one: every write after it fails as
-// `database is locked` until the app is killed.
+// The writer half of the same reload. Every statement of a batch looks its handle up by name, so a batch the old
+// runtime had in flight is pulled out from under either way: closing the handle frees it mid-batch and crashes, and
+// `open` registering over the name sends the rest of the batch to the new handle and leaves its `BEGIN EXCLUSIVE` open
+// on the old one, where every write after it fails as `database is locked` until the app is killed.
 describe('openNitroConnection — the writer a previous JS runtime left open', () => {
-  it('closes it by name before opening its own, so it cannot keep the lock', () => {
-    mockOpen.mockReturnValue(fakeHandle() as never);
+  it('leaves it to finish and opens its own under a name of its own', () => {
+    registeredNatively('reloaded.db');
+    const writer = fakeHandle();
+    mockOpenSecondary.mockReturnValue(writer as never);
 
-    openNitroConnection('reloaded.db');
+    const conn = openNitroConnection('reloaded.db');
 
-    expect(mockNativeClose).toHaveBeenCalledWith('reloaded.db');
-    expect(mockNativeClose.mock.invocationCallOrder[0]).toBeLessThan(mockOpen.mock.invocationCallOrder[0]);
+    expect(mockNativeClose).not.toHaveBeenCalled();
+    expect(mockOpen).not.toHaveBeenCalled();
+    expect(mockOpenSecondary).toHaveBeenCalledWith({ name: 'reloaded.db', handle: expect.stringMatching(/^reloaded\.db:writer:.+/) });
+    conn.execute('SELECT 1;');
+    expect(sqlOf(writer)).toContain('SELECT 1;');
   });
 
   it('opens as usual when nothing is registered under the name, which is a cold start', () => {
     mockOpen.mockReturnValue(fakeHandle() as never);
-    mockNativeClose.mockImplementationOnce(() => {
-      throw new Error('Database reloaded2.db is not open');
-    });
 
     const conn = openNitroConnection('reloaded2.db');
 
+    expect(mockOpen).toHaveBeenCalledWith({ name: 'reloaded2.db' });
     expect(conn).toBeDefined();
     expect(captureException).not.toHaveBeenCalled();
   });

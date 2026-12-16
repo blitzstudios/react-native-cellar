@@ -136,20 +136,45 @@ function isHandleInUse(error: unknown): boolean {
   return String((error as { message?: unknown })?.message ?? error).includes('is already in use');
 }
 
+/** A name for a handle whose usual name a previous JS runtime's handle still holds. */
+function staleHandleName(name: string): string {
+  return `${name}:${Date.now().toString(36)}`;
+}
+
+/** Whether nitro has a connection registered under `name`. */
+function isRegistered(name: string): boolean {
+  try {
+    NitroSQLite.native.execute(name, 'SELECT 1;');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Opens `name`'s dedicated reader, reclaiming the handle if a previous JS runtime left it open.
+ * Opens `name`'s writer, under a name of its own if a previous JS runtime's writer still holds `name`.
  *
  * {@linkcode closeNitroConnection} can only hand back handles this module's own map knows about, and that map lives in
- * the JS heap. A JS reload replaces the JS runtime in the same native process, so the new runtime starts
- * with an empty map while nitro's registry still holds every handle the old one opened. `open` registers a writer over
- * the old one without complaint, which leaks it ({@linkcode reclaimStaleWriter} closes it first); a secondary handle's
- * name is exclusive, so the reader is the one that collides.
+ * the JS heap. A JS reload replaces the JS runtime in the same native process, so the new runtime starts with an empty
+ * map while nitro's registry still holds every handle the old one opened, and work the old runtime started can still
+ * be running on them. Nitro looks a handle up by name for every statement, so a stale handle can be neither closed nor
+ * registered over: closing it frees the connection under a batch still running on it, and registering over it sends
+ * the rest of the batch, its `COMMIT` included, to the new handle, leaving the old one holding the write lock. Left
+ * alone, the old work finishes on its own handle and releases the lock, at the cost of the handle's memory. The same
+ * goes for the reader.
+ */
+function openWriter(name: string): ReturnType<typeof open> {
+  if (!isRegistered(name)) return open({ name });
+  return openSecondary({ name, handle: staleHandleName(`${name}:writer`) });
+}
+
+/**
+ * Opens `name`'s dedicated reader, under a name of its own if a previous JS runtime's reader still holds the usual one.
  *
- * Losing it is not the small thing it reads as. {@linkcode readRows} falls back to the writer handle, so the ranker's
- * multi statement `TEMP` work starts interleaving with an ingest's savepoint on one connection, SQLite refuses the
- * nested transaction, and each refusal sends the store through recovery: a reopen and a refetch of everything it holds.
- * So this tries hard: close the stale handle by name and retry, and failing that take a unique name, which cannot
- * collide with anything.
+ * Losing the reader is not the small thing it reads as. {@linkcode readRows} falls back to the writer handle, so the
+ * ranker's multi statement `TEMP` work starts interleaving with an ingest's savepoint on one connection, SQLite refuses
+ * the nested transaction, and each refusal sends the store through recovery: a reopen and a refetch of everything it
+ * holds.
  */
 function openReader(name: string): ReturnType<typeof openSecondary> | undefined {
   const preferred = `${name}:reader`;
@@ -158,26 +183,7 @@ function openReader(name: string): ReturnType<typeof openSecondary> | undefined 
   } catch (error) {
     if (!isHandleInUse(error)) throw error;
   }
-
-  // Addressed by name, which is how nitro identifies a connection — holding the original object is not required, and
-  // after a reload there is no object to hold.
-  try {
-    NitroSQLite.native.close(preferred);
-    return openSecondary({ name, handle: preferred });
-  } catch {
-    /* the stale handle would not close, or the retry lost the same race; fall through to a name of our own */
-  }
-
-  return openSecondary({ name, handle: `${preferred}:${Date.now().toString(36)}` });
-}
-
-/** A JS reload leaves the previous runtime's writer registered natively; close it before opening our own. */
-function reclaimStaleWriter(name: string): void {
-  try {
-    NitroSQLite.native.close(name);
-  } catch {
-    /* nothing registered under the name: a cold start */
-  }
+  return openSecondary({ name, handle: staleHandleName(preferred) });
 }
 
 /** Options for {@linkcode openNitroConnection}. */
@@ -202,11 +208,9 @@ export function openNitroConnection(name: string, opts?: NitroConnectionOptions)
   // Reopening a database this process already holds — a Fast Refresh re-running init, or a store rebound after a
   // schema change — has to hand the previous handles back first. Registering over them would leak them, and because a
   // secondary handle's name is exclusive, the reader is the one that would not come back.
-  const heldByThisRuntime = openConnections.has(name);
   closeNitroConnection(name);
-  if (!heldByThisRuntime) reclaimStaleWriter(name);
 
-  const writer = open({ name });
+  const writer = openWriter(name);
   applyPragmas(writer, name);
   const handles: Array<{ close(): void }> = [writer];
 
